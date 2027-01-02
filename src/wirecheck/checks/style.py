@@ -45,7 +45,7 @@ def naming_drift(ctx: CheckContext) -> Iterator[Finding]:
 
 
 def print_in_logging_codebase(ctx: CheckContext) -> Iterator[Finding]:
-    """WC502: new print() in library code of a project that logs."""
+    """WC502: new console output in library code of a project that logs."""
     conv = ctx.trusted("output.library")
     if not conv or conv.value != "logging":
         return
@@ -59,7 +59,7 @@ def print_in_logging_codebase(ctx: CheckContext) -> Iterator[Finding]:
                     Severity.WARNING,
                     m,
                     line,
-                    f"`print()` in library code; this project logs ({conv.confidence:.0%} of {conv.support} modules)",
+                    f"Console output in library code; this project logs ({conv.confidence:.0%} of {conv.support} modules)",
                     "Use the module's logger: `logger = logging.getLogger(__name__)`.",
                 )
 

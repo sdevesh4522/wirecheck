@@ -187,6 +187,24 @@ def _is_log_print(node: ast.Call) -> bool:
     return True
 
 
+def _is_log_pprint(node: ast.Call) -> bool:
+    """Whether a pprint() call targets standard output."""
+    stream = node.args[1] if len(node.args) > 1 else None
+
+    for keyword in node.keywords:
+        if keyword.arg == "stream":
+            stream = keyword.value
+            break
+
+    if stream is None:
+        return True
+
+    if isinstance(stream, ast.Constant) and stream.value is None:
+        return True
+
+    return pyfacts.dotted(stream) == "sys.stdout"
+
+
 _SKIP_FIELDS = {"ctx", "type_comment", "annotation", "returns", "lineno", "col_offset", "end_lineno", "end_col_offset"}
 
 
@@ -439,6 +457,7 @@ class _Scope:
         "unsafe",
         "declared_global",
         "deleted",
+        "import_targets",
     )
 
     def __init__(self, kind: str, parent: _Scope | None = None) -> None:
@@ -448,6 +467,7 @@ class _Scope:
         self.parent = parent
         self.bound: set[str] = set()
         self.imported: set[str] = set()  # names that an import binds here
+        self.import_targets: dict[str, str] = {}  # local import names mapped to their actual targets
         self.assigned: set[str] = set()  # names that anything else binds here
         self.binds: dict[str, int] = {}  # name -> the first line here that binds it
         self.unsafe: set[str] = set()  # bound inside a loop or a `try`, so a later read may not be the first pass
@@ -1009,6 +1029,8 @@ class _Collector(ast.NodeVisitor):
         for alias in node.names:
             local = alias.asname or alias.name.split(".")[0]
             self._bind(local, node.lineno, imported=True)
+            if not self.type_checking_depth:
+                self._binding_scope().import_targets[local] = alias.name if alias.asname else alias.name.split(".")[0]
             self.mod.imports.append(
                 ImportRef(
                     module=alias.name,
@@ -1052,6 +1074,8 @@ class _Collector(ast.NodeVisitor):
                 continue
             local = alias.asname or alias.name
             self._bind(local, node.lineno, imported=True)
+            if not self.type_checking_depth:
+                self._binding_scope().import_targets[local] = f"{target}.{alias.name}"
             self.mod.imports.append(
                 ImportRef(
                     module=target,
@@ -1553,6 +1577,17 @@ class _Collector(ast.NodeVisitor):
         fname = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
         if fname == "print" and isinstance(func, ast.Name) and _is_log_print(node):
             self.mod.print_calls.append(node.lineno)
+        elif isinstance(func, ast.Name) or fname in {"pprint", "write"}:
+            dotted = pyfacts.dotted(func)
+            root, dot, tail = dotted.partition(".")
+            scope = self.scope.binder(root)
+
+            if scope is not None and root not in scope.assigned:
+                target = scope.import_targets.get(root)
+                if target:
+                    resolved = target + dot + tail
+                    if resolved == "sys.stdout.write" or (resolved == "pprint.pprint" and _is_log_pprint(node)):
+                        self.mod.print_calls.append(node.lineno)
         if fname in _DYNAMIC_IMPORT_CALLS:
             self.mod.dynamic_imports = True
         literal_import = self._import_module_literal(node)
