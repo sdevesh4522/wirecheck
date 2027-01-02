@@ -33,6 +33,7 @@ class CheckResult:
     stats: dict = field(default_factory=dict)
     contracts: Conventions = field(default_factory=Conventions)
     claim_verdicts: list[claims.Verdict] | None = None
+    oversized_files: list[str] = field(default_factory=list)
 
     def failed(self, fail_on: Severity) -> bool:
         """True when any finding is at least as severe as `fail_on`."""
@@ -364,7 +365,8 @@ def run_check(
         touched=changes.touched if has_git else None,
     )
     contracts.hubs = ctx.hubs
-    checked = sorted(changes.added_lines)
+    oversized = sorted(index.oversized_files.intersection(changes.added_lines))
+    checked = sorted(set(changes.added_lines) - index.oversized_files)
     findings = run_checks(ctx, rules) if checked or changes.deleted_files or changes.deleted_other else []
     findings.extend(conflict_findings)
     findings.sort(key=lambda f: (f.path, f.line, f.rule, f.message))
@@ -379,6 +381,7 @@ def run_check(
         base=changes.base,
         findings=findings,
         files_checked=checked,
+        oversized_files=oversized,
         duration_s=round(time.perf_counter() - started, 4),
         stats=stats,
         contracts=contracts,

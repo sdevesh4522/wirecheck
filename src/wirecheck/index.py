@@ -355,6 +355,7 @@ class ProjectIndex:
     text_files: list[str] = field(default_factory=list)
     top_packages: set[str] = field(default_factory=set)
     stats: dict = field(default_factory=dict)
+    oversized_files: set[str] = field(default_factory=set)
     _ref_names: dict[str, set[str]] | None = None
     _path_modules: dict[str, Module] | None = None
     _path_tops: set[str] | None = None
@@ -1196,7 +1197,13 @@ def _save_cache(root: Path, entries: dict[str, Module]) -> None:
 
 
 # ------------------------------------------------------------------- building
-def _read_sources(root: Path, py_files: list[str], overrides: dict[str, str | None], cfg: Config) -> dict[str, str]:
+def _read_sources(
+    root: Path,
+    py_files: list[str],
+    overrides: dict[str, str | None],
+    cfg: Config,
+    oversized_files: set[str] | None = None,
+) -> dict[str, str]:
     """Repo-relative path -> source text of every Python file small enough to index."""
     out: dict[str, str] = {}
     for rel in py_files:
@@ -1209,6 +1216,8 @@ def _read_sources(root: Path, py_files: list[str], overrides: dict[str, str | No
             continue
         if len(raw) <= cfg.max_file_bytes:
             out[rel] = decode_source(raw)
+        elif oversized_files is not None:
+            oversized_files.add(rel)
     return out
 
 
@@ -1291,14 +1300,17 @@ def build_index(
     template_files = [
         p for p in files if "templates" in PurePosixPath(p).parts[:-1] and Path(p).suffix.lower() not in PYTHON_SUFFIXES
     ]
+    oversized_files: set[str] = set()
+
     if staged_tree is None:
-        sources = _read_sources(root, py_files, overrides, cfg)
+        sources = _read_sources(root, py_files, overrides, cfg, oversized_files)
     else:
-        sources = staged_tree.read(py_files, cfg.max_file_bytes)
+        sources = staged_tree.read(py_files, cfg.max_file_bytes, oversized_files=oversized_files)
         config_text = staged_tree.read(text_files, cfg.max_file_bytes)
         template_text = staged_tree.read(template_files, cfg.max_file_bytes)
     roots = detect_source_roots(root, py_files, cfg, files=files, sources=sources)
     index = ProjectIndex(root=root, config=cfg, source_roots=roots)
+    index.oversized_files = oversized_files
     index.manifests = manifest_dirs(files)
     index.staged_tree = staged_tree
 

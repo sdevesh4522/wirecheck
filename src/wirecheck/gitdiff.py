@@ -413,7 +413,13 @@ class StagedTree:
                     parent = parent.rpartition("/")[0]
         return cls(root, blobs, directories)
 
-    def read(self, paths: Iterable[str], max_bytes: int | None = None) -> dict[str, str]:
+    def read(
+        self,
+        paths: Iterable[str],
+        max_bytes: int | None = None,
+        *,
+        oversized_files: set[str] | None = None,
+    ) -> dict[str, str]:
         """Read just the requested files in batches. Never substitute worktree bytes."""
         wanted = [p for p in paths if p in self.blobs]
         if wanted and max_bytes is not None:
@@ -422,7 +428,13 @@ class StagedTree:
             sizes = _git(self.root, "cat-file", "--batch-check=%(objectsize)", input=ids).splitlines()
             if len(sizes) != len(wanted) or not all(s.isdigit() for s in sizes):
                 raise GitError("could not determine staged file sizes")
-            wanted = [p for p, size in zip(wanted, sizes, strict=True) if int(size) <= max_bytes]
+            accepted = []
+            for p, size in zip(wanted, sizes, strict=True):
+                if int(size) <= max_bytes:
+                    accepted.append(p)
+                elif oversized_files is not None:
+                    oversized_files.add(p)
+            wanted = accepted
         texts = {}
         for pos in range(0, len(wanted), 128):
             chunk = wanted[pos : pos + 128]

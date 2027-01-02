@@ -118,16 +118,23 @@ def _plural(n: int, word: str) -> str:
 def summary_line(result: Any) -> str:
     c = counts_of(result)
     files = len(getattr(result, "files_checked", []) or [])
+    oversized = getattr(result, "oversized_files", []) or []
     dur = float(getattr(result, "duration_s", 0.0) or 0.0)
     where = f"{files} file{'s' if files != 1 else ''} checked in {dur:.2f}s"
+
+    if oversized:
+        where += f"; skipped oversized files: {', '.join(oversized)}"
+
     if not any(c.values()):
         if (
             not files
+            and not oversized
             and not getattr(result, "claim_verdicts", None)
             and not (getattr(result, "stats", None) or {}).get("deleted_files")
         ):
             return "wirecheck: no findings, because no Python file changed (to check your last commits: wirecheck check --base HEAD~5)"
         return f"wirecheck: no findings ({where})"
+
     parts = ", ".join(_plural(c[s.value], s.value) for s in _SEVERITY_ORDER)
     return f"wirecheck: {parts} ({where})"
 

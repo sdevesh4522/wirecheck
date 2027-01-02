@@ -10,6 +10,7 @@ from wirecheck.config import load_config
 from wirecheck.engine import FAST_RULES, run_check
 from wirecheck.index import _cache_path
 from wirecheck.model import Severity
+from wirecheck.report import summary_line
 
 BASE = {
     "app/__init__.py": "",
@@ -276,3 +277,87 @@ def test_invalid_max_file_bytes(repo, value):
     repo.write({"pyproject.toml": f"[tool.wirecheck]\nmax_file_bytes = {value}\n"})
     with pytest.raises(SystemExit, match="max_file_bytes"):
         load_config(repo.root)
+
+
+def test_oversized_file_is_skipped(repo):
+    cfg = repo.config()
+    cfg.max_file_bytes = 100
+    repo.write({"app/large.py": "#" * 101})
+
+    result = repo.check(config=cfg)
+
+    assert result.files_checked == []
+    assert result.oversized_files == ["app/large.py"]
+    assert "app/large.py" in summary_line(result)
+    assert "0 files checked" in summary_line(result)
+    assert "no Python file changed" not in summary_line(result)
+
+
+def test_mixed_oversized_and_normal_files(repo):
+    cfg = repo.config()
+    cfg.max_file_bytes = 100
+    repo.write(
+        {
+            "app/large.py": "#" * 101,
+            "app/small.py": "x = 1\n",
+        }
+    )
+
+    result = repo.check(config=cfg)
+
+    assert result.files_checked == ["app/small.py"]
+    assert result.oversized_files == ["app/large.py"]
+    assert "1 file checked" in summary_line(result)
+
+
+def test_file_at_size_limit_is_checked(repo):
+    cfg = repo.config()
+    cfg.max_file_bytes = 100
+    repo.write({"app/exact.py": "#" * 100})
+
+    result = repo.check(config=cfg)
+
+    assert result.files_checked == ["app/exact.py"]
+    assert result.oversized_files == []
+
+
+def test_unchanged_oversized_file_is_not_reported(repo):
+    cfg = repo.config()
+    cfg.max_file_bytes = 100
+    repo.write({"app/large.py": "#" * 101}).commit("large file")
+    repo.write({"app/small.py": "x = 1\n"})
+
+    result = repo.check(config=cfg)
+
+    assert result.files_checked == ["app/small.py"]
+    assert result.oversized_files == []
+    assert "app/large.py" not in summary_line(result)
+
+
+def test_staged_oversized_file_uses_index_size(repo):
+    cfg = repo.config()
+    cfg.max_file_bytes = 100
+    repo.write({"app/large.py": "#" * 101})
+    repo.git("add", "app/large.py")
+    repo.write({"app/large.py": "x = 1\n"})
+
+    result = repo.check(staged=True, config=cfg)
+
+    assert result.files_checked == []
+    assert result.oversized_files == ["app/large.py"]
+
+
+def test_multiple_oversized_files_are_sorted(repo):
+    cfg = repo.config()
+    cfg.max_file_bytes = 100
+    repo.write(
+        {
+            "app/z.py": "#" * 101,
+            "app/a.py": "#" * 150,
+        }
+    )
+
+    result = repo.check(config=cfg)
+
+    assert result.files_checked == []
+    assert result.oversized_files == ["app/a.py", "app/z.py"]
