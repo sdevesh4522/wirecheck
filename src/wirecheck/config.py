@@ -292,6 +292,7 @@ _CONFIG_SETTINGS = {
     "fail_on",
     "min_confidence",
     "min_support",
+    "max_file_bytes",
     "decorated_is_wired",
     "known_packages",
 }
@@ -363,6 +364,12 @@ def _apply(cfg: Config, data: dict, *, warn_unknown: bool = True) -> None:
         if data["min_support"] < 1:
             raise ValueError("min_support must be at least 1")
         cfg.min_support = data["min_support"]
+    if "max_file_bytes" in data:
+        if type(data["max_file_bytes"]) is not int:
+            raise ValueError("max_file_bytes must be an integer")
+        if data["max_file_bytes"] < 1:
+            raise ValueError("max_file_bytes must be at least 1")
+        cfg.max_file_bytes = data["max_file_bytes"]
     if "decorated_is_wired" in data:
         if not isinstance(data["decorated_is_wired"], bool):
             raise ValueError("decorated_is_wired must be a boolean")

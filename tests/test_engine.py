@@ -6,6 +6,7 @@ import subprocess
 import pytest
 
 from helpers_repo import Repo, findings_for
+from wirecheck.config import load_config
 from wirecheck.engine import FAST_RULES, run_check
 from wirecheck.index import _cache_path
 from wirecheck.model import Severity
@@ -259,3 +260,19 @@ def test_wc101_cached_and_uncached_results_match(repo):
     assert wc101(cached)
     assert wc101(cached) == wc101(warm_cached)
     assert wc101(cached) == wc101(uncached)
+
+
+def test_max_file_bytes_config(repo):
+    repo.write({"pyproject.toml": "[tool.wirecheck]\nmax_file_bytes = 2048\n"})
+    assert load_config(repo.root).max_file_bytes == 2048
+
+
+def test_max_file_bytes_default(repo):
+    assert load_config(repo.root).max_file_bytes == 1_500_000
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "1.5", "true", '"1000"'])
+def test_invalid_max_file_bytes(repo, value):
+    repo.write({"pyproject.toml": f"[tool.wirecheck]\nmax_file_bytes = {value}\n"})
+    with pytest.raises(SystemExit, match="max_file_bytes"):
+        load_config(repo.root)
