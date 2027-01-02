@@ -365,3 +365,101 @@ def test_wc505_silent_for_a_test_under_another_name(repo, path, code):
 def test_wc505_still_reports_a_module_without_a_test(repo, path, code):
     repo.write({**CART, path: code})
     assert "app.cart" in {f.symbol for f in findings_for(repo.check(), "WC505")}
+
+
+@pytest.mark.parametrize(
+    ("imports", "call", "reported"),
+    [
+        ("from pprint import pprint", "pprint(value)", True),
+        ("import pprint", "pprint.pprint(value)", True),
+        ("import pprint as pp", "pp.pprint(value)", True),
+        ("from pprint import pprint as pp", "pp(value)", True),
+        ("import pprint", "pprint.pformat(value)", False),
+        ("import pprint", "pprint.pprint(value, stream=None)", True),
+        ("import pprint", "pprint.pprint(value, stream=sys.stdout)", True),
+        ("import pprint", "pprint.pprint(value, stream=sys.stderr)", False),
+        ("import pprint", "pprint.pprint(value, handle)", False),
+        ("", "sys.stdout.write(str(value))", True),
+        ("import sys as s", "s.stdout.write(str(value))", True),
+        ("from sys import stdout", "stdout.write(str(value))", True),
+        ("", "sys.stderr.write(str(value))", False),
+        ("", "handle.write(str(value))", False),
+    ],
+)
+def test_wc502_console_output(repo, imports, call, reported):
+    source = f"import sys\n{imports}\nhandle = None\n" + NEW_MODULE.replace('print("debug", value)', call)
+    repo.write(
+        {
+            "app/newmod.py": source,
+            "app/mod0.py": "import app.newmod\n" + _module(0),
+        }
+    )
+
+    assert bool(findings_for(repo.check(), "WC502")) is reported
+
+
+def test_wc502_shadowed_pprint_is_not_reported(repo):
+    source = "from pprint import pprint\n" + NEW_MODULE.replace(
+        'print("debug", value)',
+        "pprint = lambda x: x\n    pprint(value)",
+    )
+    repo.write(
+        {
+            "app/newmod.py": source,
+            "app/mod0.py": "import app.newmod\n" + _module(0),
+        }
+    )
+
+    assert not findings_for(repo.check(), "WC502")
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "pprint.pprint(value)",
+        "sys.stdout.write(str(value))",
+    ],
+)
+def test_wc502_console_output_in_cli_is_allowed(repo, call):
+    source = "import sys\nimport pprint\n" + NEW_MODULE.replace('print("debug", value)', call)
+    repo.write({"app/__main__.py": source})
+
+    assert not findings_for(repo.check(), "WC502")
+
+
+@pytest.mark.parametrize(
+    ("statement", "call"),
+    [
+        ("from pprint import pprint", "pprint(value)"),
+        ("from pprint import pprint as pp", "pp(value)"),
+        ("import sys", "sys.stdout.write(str(value))"),
+    ],
+)
+def test_wc502_local_imports(repo, statement, call):
+    source = NEW_MODULE.replace(
+        'print("debug", value)',
+        f"{statement}\n    {call}",
+    )
+    repo.write(
+        {
+            "app/newmod.py": source,
+            "app/mod0.py": "import app.newmod\n" + _module(0),
+        }
+    )
+
+    assert findings_for(repo.check(), "WC502")
+
+
+def test_wc502_import_does_not_leak_between_functions(repo):
+    source = "def other():\n    from pprint import pprint\n    return pprint\n\n" + NEW_MODULE.replace(
+        'print("debug", value)',
+        "pprint = lambda x: x\n    pprint(value)",
+    )
+    repo.write(
+        {
+            "app/newmod.py": source,
+            "app/mod0.py": "import app.newmod\n" + _module(0),
+        }
+    )
+
+    assert not findings_for(repo.check(), "WC502")
