@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import builtins
 import configparser
 import re
 import shlex
@@ -1638,6 +1639,171 @@ def _remaining_limits(ctx: CheckContext, folder: PurePosixPath) -> Iterator[floa
                 yield value
 
 
+# Tests, generated files and installed packages are normally not measured.
+_NORMAL_OMIT_PATTERNS = re.compile(
+    r"^(?:/.*"
+    r"|(?:.*/)?(?:tests?|migrations|docs?|examples?|build|dist|(?:site|dist)-packages|\.?venv|env|\.tox|\.nox)/.*"
+    r"|(?:.*/)?(?:setup|conftest|noxfile|__init__|__main__|_?version|[^/]*_test|[^/]*_pb2(?:_grpc)?)\.py"
+    r"|(?:.*/)?test_[^/]*"
+    r")$"
+)
+# Lines that the documentation of coverage.py suggests to exclude. The entries are regular expressions themselves,
+# so `@(abc\.)?abstractmethod` and `^\s*\.\.\.$` are common spellings.
+_NORMAL_EXCLUDE_PATTERNS = re.compile(
+    r"no.{0,4}cover|TYPE_CHECKING|NotImplemented|__main__|@.*(?:overload|abstractmethod)|__(?:repr|str)__"
+    r"|AssertionError|assert_never|Protocol|ImportError|\bdebug\b|if\W+(?:0|False)\b|^\W*\.\.\.\W*$",
+    re.IGNORECASE,
+)
+_BOOL_TRUE = frozenset({"true", "1", "yes", "on"})
+_BOOL_FALSE = frozenset({"false", "0", "no", "off"})
+
+
+def _split_cov_entries(raw: object) -> set[str]:
+    if isinstance(raw, list):
+        return {str(item).strip() for item in raw if str(item).strip()}
+    if not isinstance(raw, str):
+        return set()
+    items = []
+    for line in raw.splitlines():
+        for part in line.split(","):
+            entry = part.strip()
+            if entry:
+                items.append(entry)
+    return set(items)
+
+
+def _find_cov_line(text: str, section_header: str, key: str) -> int:
+    in_section = False
+    for idx, raw in enumerate(text.splitlines(), start=1):
+        stripped = raw.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_section = stripped.lower() == section_header.lower()
+            continue
+        if in_section and re.match(rf"^{re.escape(key)}\s*[:=]", stripped, re.I):
+            return idx
+    return 1
+
+
+def _parse_coverage_config(name: str, text: str) -> tuple[bool | None, int, dict[str, set[str]], dict[str, int]]:
+    branch: bool | None = None
+    branch_line = 1
+    lists: dict[str, set[str]] = {"omit": set(), "exclude_lines": set(), "exclude_also": set()}
+    key_lines: dict[str, int] = {}
+    if not text.strip():
+        return branch, branch_line, lists, key_lines
+    if name == "pyproject.toml":
+        try:
+            data = tomllib.loads(text)
+        except tomllib.TOMLDecodeError:
+            return branch, branch_line, lists, key_lines
+        raw_branch = _toml_setting(data, "tool", "coverage", "run", "branch")
+        if isinstance(raw_branch, bool):
+            branch = raw_branch
+            branch_line = _find_cov_line(text, "[tool.coverage.run]", "branch")
+        for key, section, header in (
+            ("omit", "run", "[tool.coverage.run]"),
+            ("exclude_lines", "report", "[tool.coverage.report]"),
+            ("exclude_also", "report", "[tool.coverage.report]"),
+        ):
+            val = _toml_setting(data, "tool", "coverage", section, key)
+            if val is not None:
+                lists[key] = _split_cov_entries(val)
+                key_lines[key] = _find_cov_line(text, header, key)
+        return branch, branch_line, lists, key_lines
+    if name not in (".coveragerc", "setup.cfg", "tox.ini"):
+        return branch, branch_line, lists, key_lines
+    run_sec = "run" if name == ".coveragerc" else "coverage:run"
+    rep_sec = "report" if name == ".coveragerc" else "coverage:report"
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        parser.read_string(text)
+    except configparser.Error:
+        return branch, branch_line, lists, key_lines
+    if parser.has_option(run_sec, "branch"):
+        raw_b = parser.get(run_sec, "branch").strip().lower()
+        if raw_b in _BOOL_TRUE:
+            branch = True
+        elif raw_b in _BOOL_FALSE:
+            branch = False
+        branch_line = _find_cov_line(text, f"[{run_sec}]", "branch")
+    for key, sec in (("omit", run_sec), ("exclude_lines", rep_sec), ("exclude_also", rep_sec)):
+        if parser.has_option(sec, key):
+            lists[key] = _split_cov_entries(parser.get(sec, key))
+            key_lines[key] = _find_cov_line(text, f"[{sec}]", key)
+    return branch, branch_line, lists, key_lines
+
+
+def _folder_old_coverage(ctx: CheckContext, folder: PurePosixPath) -> tuple[bool | None, dict[str, set[str]]]:
+    """Combined old coverage settings across all config files in `folder`."""
+    old_lists: dict[str, set[str]] = {"omit": set(), "exclude_lines": set(), "exclude_also": set()}
+    old_branch: bool | None = None
+    for cfg_name in (".coveragerc", "pyproject.toml", "setup.cfg", "tox.ini"):
+        rel = cfg_name if str(folder) == "." else f"{folder}/{cfg_name}"
+        old_text = _read_text(ctx, rel, base=True) or ""
+        if not old_text:
+            continue
+        b, _, lists, _ = _parse_coverage_config(cfg_name, old_text)
+        if b is True:
+            old_branch = True
+        elif b is False and old_branch is None:
+            old_branch = False
+        for key in old_lists:
+            old_lists[key] |= lists[key]
+    return old_branch, old_lists
+
+
+def _coverage_config_weakened(ctx: CheckContext) -> Iterator[Finding]:
+    """WC403: new coverage `omit`/`exclude_lines`/`exclude_also` entries or `branch = False`."""
+    candidates = sorted(set(ctx.changes.base_sources) | set(ctx.changes.added_lines))
+    folder_cache: dict[PurePosixPath, tuple[bool | None, dict[str, set[str]]]] = {}
+    for path in candidates:
+        if not gitdiff.is_pytest_settings(path) or path in ctx.changes.deleted_files:
+            continue
+        p = PurePosixPath(path)
+        name = p.name
+        if name not in (".coveragerc", "pyproject.toml", "setup.cfg", "tox.ini"):
+            continue
+        new_text = _read_text(ctx, path, base=False) or ""
+        if not new_text:
+            continue
+        old_text = _read_text(ctx, path, base=True) or ""
+        old_branch, _, _, _ = _parse_coverage_config(name, old_text)
+        if p.parent not in folder_cache:
+            folder_cache[p.parent] = _folder_old_coverage(ctx, p.parent)
+        folder_branch, folder_old_lists = folder_cache[p.parent]
+        new_branch, new_branch_line, new_lists, new_lines = _parse_coverage_config(name, new_text)
+        effective_old_branch = old_branch if old_branch is not None else folder_branch
+        if effective_old_branch is True and new_branch is False and not _is_suppressed_wc403(new_text, new_branch_line):
+            yield finding(
+                "WC403",
+                Severity.WARNING,
+                path,
+                new_branch_line,
+                "coverage `branch` changed from true to false",
+                "Keep branch coverage enabled instead of disabling it to raise the reported percentage.",
+            )
+        for key in ("omit", "exclude_lines", "exclude_also"):
+            added = sorted(new_lists[key] - folder_old_lists[key])
+            if key == "omit":
+                added = [entry for entry in added if not _NORMAL_OMIT_PATTERNS.match(entry)]
+            else:
+                added = [entry for entry in added if not _NORMAL_EXCLUDE_PATTERNS.search(re.sub(r"\\s|\\", "", entry))]
+            if not added:
+                continue
+            line_no = new_lines.get(key, 1)
+            if _is_suppressed_wc403(new_text, line_no):
+                continue
+            sample = ", ".join(f"`{entry}`" for entry in added[:3])
+            yield finding(
+                "WC403",
+                Severity.WARNING,
+                path,
+                line_no,
+                f"coverage `{key}` adds new exclusion {sample}",
+                f"Test the excluded code instead of hiding it via `{key}`.",
+            )
+
+
 def _coverage_limit_weakened(ctx: CheckContext) -> Iterator[Finding]:
     """WC403: coverage fail_under / --cov-fail-under lowered or removed."""
     for path in sorted(ctx.changes.base_sources):
@@ -1924,6 +2090,162 @@ def _parametrize_fixture_names(ctx: CheckContext, m: Module) -> set[str]:
     return names
 
 
+def _builtin_exc(name: str) -> type[BaseException] | None:
+    obj = getattr(builtins, name, None)
+    return obj if isinstance(obj, type) and issubclass(obj, BaseException) else None
+
+
+def _raises_call_kind(call: ast.Call) -> str | None:
+    func = call.func
+    if isinstance(func, ast.Name) and func.id == "raises":
+        return "raises"
+    if isinstance(func, ast.Attribute):
+        if func.attr == "raises":
+            return "raises"
+        if func.attr == "assertRaises":
+            return "assertRaises"
+        if func.attr == "assertRaisesRegex":
+            return "assertRaisesRegex"
+    return None
+
+
+def _raises_signature(
+    call: ast.Call, bound_var: str | None = None, var_checked: bool = False
+) -> tuple[int, str, str, bool] | None:
+    kind = _raises_call_kind(call)
+    if kind is None or not call.args:
+        return None
+    exc_node = call.args[0]
+    if not isinstance(exc_node, ast.Name):
+        return None
+    has_match = kind == "assertRaisesRegex"
+    if kind == "raises":
+        for kw in call.keywords:
+            if kw.arg in ("match", "check") and not has_match:
+                has_match = not (isinstance(kw.value, ast.Constant) and kw.value.value is None)
+    if not has_match and bound_var and var_checked:
+        has_match = True
+    return (call.lineno, kind, exc_node.id, has_match)
+
+
+def _node_checks_exc_var(node: ast.FunctionDef | ast.AsyncFunctionDef, var_name: str) -> bool:
+    """True when the test uses the caught error again: an assert, `e.match(...)`, a helper or a variable."""
+    return any(isinstance(n, ast.Name) and n.id == var_name and isinstance(n.ctx, ast.Load) for n in ast.walk(node))
+
+
+def _shadowed_exception_names(tree: ast.Module) -> set[str]:
+    """Exception-like names defined or imported in the file (not the Python builtins)."""
+    shadowed: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            shadowed.add(node.name)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                bound = alias.asname or alias.name.split(".", 1)[0]
+                shadowed.add(bound)
+        elif isinstance(node, ast.ImportFrom):
+            if node.module == "builtins":
+                continue
+            for alias in node.names:
+                if alias.name != "*":
+                    shadowed.add(alias.asname or alias.name)
+    return shadowed
+
+
+def _extract_test_raises(source: str) -> tuple[dict[str, list[tuple[int, str, str, bool]]], set[str]]:
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return {}, set()
+    shadowed = _shadowed_exception_names(tree)
+    result: dict[str, list[tuple[int, str, str, bool]]] = {}
+
+    def walk_body(nodes: list[ast.stmt], prefix: str) -> None:
+        for node in nodes:
+            if isinstance(node, ast.ClassDef):
+                walk_body(node.body, f"{prefix}{node.name}.")
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                qual = f"{prefix}{node.name}"
+                with_vars: dict[int, str] = {}
+                for sub in ast.walk(node):
+                    if isinstance(sub, (ast.With, ast.AsyncWith)):
+                        for item in sub.items:
+                            if isinstance(item.context_expr, ast.Call) and isinstance(item.optional_vars, ast.Name):
+                                with_vars[id(item.context_expr)] = item.optional_vars.id
+                found = []
+                for child in ast.walk(node):
+                    if isinstance(child, ast.Call):
+                        bound_var = with_vars.get(id(child))
+                        checked = bound_var is not None and _node_checks_exc_var(node, bound_var)
+                        if (sig := _raises_signature(child, bound_var, checked)) is not None:
+                            found.append(sig)
+                if found:
+                    found.sort(key=lambda item: item[0])
+                    result[qual] = found
+
+    walk_body(tree.body, "")
+    return result, shadowed
+
+
+def _widened_raises(ctx: CheckContext, m: Module, base: Module) -> Iterator[Finding]:
+    """WC403: `pytest.raises` / `assertRaises` widened to a base exception or dropped `match=`."""
+    new_src = _read_text(ctx, m.path, base=False)
+    old_src = _read_text(ctx, base.path, base=True)
+    if not new_src or not old_src:
+        return
+    old_map, old_shadowed = _extract_test_raises(old_src)
+    new_map, new_shadowed = _extract_test_raises(new_src)
+    shadowed = old_shadowed | new_shadowed
+    for qual, old_calls in old_map.items():
+        new_calls = new_map.get(qual)
+        if not new_calls or len(old_calls) != len(new_calls):
+            continue
+        # Remove exact (exc, has_match) pairs first so reordered blocks stay silent.
+        unmatched_old: list[tuple[int, str, str, bool]] = []
+        remaining_new = list(new_calls)
+        for old_item in old_calls:
+            _, _, old_exc, old_match = old_item
+            idx_match = next(
+                (i for i, n in enumerate(remaining_new) if n[2] == old_exc and n[3] == old_match),
+                None,
+            )
+            if idx_match is not None:
+                remaining_new.pop(idx_match)
+            else:
+                unmatched_old.append(old_item)
+        for (_, old_kind, old_exc, old_match), (line_no, new_kind, new_exc, new_match) in zip(
+            unmatched_old, remaining_new, strict=True
+        ):
+            if _is_suppressed_wc403(new_src, line_no):
+                continue
+            label = "pytest.raises" if new_kind == "raises" else new_kind
+            old_cls = None if old_exc in shadowed else _builtin_exc(old_exc)
+            new_cls = None if new_exc in shadowed else _builtin_exc(new_exc)
+            if new_match and not old_match:
+                continue  # a wider class, but now the message or the error itself is checked
+            if old_cls is not None and new_cls is not None and old_cls is not new_cls and issubclass(old_cls, new_cls):
+                yield finding(
+                    "WC403",
+                    Severity.WARNING,
+                    m,
+                    line_no,
+                    f"test `{qual}` widened `{label}` from `{old_exc}` to `{new_exc}`",
+                    f"Catch the specific `{old_exc}` exception instead of `{new_exc}`.",
+                    qual,
+                )
+            elif old_match and not new_match and old_exc == new_exc:
+                was = "match=" if old_kind == "raises" else "assertRaisesRegex"
+                yield finding(
+                    "WC403",
+                    Severity.WARNING,
+                    m,
+                    line_no,
+                    f"test `{qual}` dropped `{was}` from `{label}({new_exc})`",
+                    "Keep the message check so a different error with the same type cannot pass.",
+                    qual,
+                )
+
+
 def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
     """WC403: deleted tests, new skips, removed assertions, monkeypatched self-calls, new tests without assertions,
     tests that a later test with the same name replaces, and new coverage exclusions.
@@ -1937,6 +2259,7 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
     yield from _removed_workflow_triggers(ctx)
     yield from _pytest_settings_weakened(ctx)
     yield from _coverage_limit_weakened(ctx)
+    yield from _coverage_config_weakened(ctx)
     yield from _new_coverage_exclusions(ctx)
     yield from _disabled_linter_settings(ctx)
     own_names = _own_test_names(ctx)
@@ -2057,6 +2380,7 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
                 )
         if base is None:
             continue
+        yield from _widened_raises(ctx, m, base)
         before_assertions, helpers_before, _ = _test_assertion_counts(ctx, base, m.path, base=True)
         after_assertions, _, known_helpers = _test_assertion_counts(ctx, m, m.path, base=False)
         gone = []

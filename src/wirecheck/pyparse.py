@@ -438,6 +438,7 @@ class _Scope:
         "binds",
         "unsafe",
         "declared_global",
+        "declared_nonlocal",
         "deleted",
     )
 
@@ -451,7 +452,8 @@ class _Scope:
         self.assigned: set[str] = set()  # names that anything else binds here
         self.binds: dict[str, int] = {}  # name -> the first line here that binds it
         self.unsafe: set[str] = set()  # bound inside a loop or a `try`, so a later read may not be the first pass
-        self.declared_global: set[str] = set()  # `global`/`nonlocal` names: a read of one is not this scope's local
+        self.declared_global: set[str] = set()
+        self.declared_nonlocal: set[str] = set()
         self.deleted: set[str] = set()  # `del name` targets
 
     def binder(self, name: str) -> _Scope | None:
@@ -459,8 +461,13 @@ class _Scope:
         scope: _Scope | None = self
         class_visible = True  # a class body sees its own names, the scopes nested in it do not
         while scope is not None:
-            if name in scope.bound and (scope.kind != "class" or class_visible):
-                return scope
+            if scope.kind != "class" or class_visible:
+                if name in scope.bound:
+                    return scope
+                if name in scope.declared_global:
+                    while scope.parent is not None:
+                        scope = scope.parent
+                    return scope if name in scope.bound else None
             class_visible = class_visible and scope.kind == "block"
             scope = scope.parent
         return None
@@ -484,6 +491,8 @@ class _Collector(ast.NodeVisitor):
         self.containers: set[str] = set()  # names that mean a container with one item type
         self.module_rebound: set[str] = set()
         self.class_stack: list[str] = []
+        self.constructor_receiver = ""
+        self.instance_constructor_receiver = ""
         self.func_depth = 0
         self.try_depth = 0
         self.type_checking_depth = 0
@@ -521,6 +530,7 @@ class _Collector(ast.NodeVisitor):
         self.result_uses: dict[int, str] = {}  # id(call) -> `CallSite.result_use`
         self.sequence_uses: dict[int, str] = {}  # id(call) -> `CallSite.sequence_use`
         self.none_uses: dict[int, list[tuple[str, int]]] = {}
+        self.process_error_depth = 0  # a command that fails is expected here
         self.patch_error_depth = 0  # a missing `mock.patch` target is caught or expected here
         self.patches: list[tuple[str, PatchTarget, _Scope]] = []  # calls that may be `mock.patch`, with the callee
         self.bound_lines: dict[str, int] = {}  # name -> line of its first binding
@@ -564,6 +574,16 @@ class _Collector(ast.NodeVisitor):
 
     def _receiver_type(self, node: ast.expr) -> str:
         return self._receiver_type_and_source(node)[0]
+
+    def _imported_receiver(self, node: ast.expr) -> str:
+        if (
+            isinstance(node, ast.Name)
+            and not self._lookup(node.id)
+            and node.id not in self._shadowed_imports()
+            and any(imp.name and imp.alias == node.id and not imp.is_star for imp in self.mod.imports)
+        ):
+            return f"@import:{node.id}"
+        return ""
 
     def _shadowed_imports(self) -> set[str]:
         """Names bound locally or reassigned at module level, hiding top-level imports."""
@@ -716,6 +736,21 @@ class _Collector(ast.NodeVisitor):
         if self.func_depth == 0 and len(self.class_stack) == 1:
             self_type = f"@class:{self.class_stack[0]}"
         self.envs.append(pyfacts.local_types(node, node.body, self_type, self.containers, self.rebound))
+        outer_constructor_receiver = self.constructor_receiver
+        outer_instance_constructor_receiver = self.instance_constructor_receiver
+        self.constructor_receiver = ""
+        self.instance_constructor_receiver = ""
+        params = node.args.posonlyargs + node.args.args
+        if self_type and params and self.envs[-1].get(params[0].arg) == self_type and params[0].arg not in self.rebound:
+            decorators = [pyfacts.dotted(d) for d in node.decorator_list]
+            if (
+                decorators == ["classmethod"]
+                and "classmethod" not in self.mod.bound_names
+                and "classmethod" not in self._shadowed_imports()
+            ):
+                self.constructor_receiver = params[0].arg
+            elif not decorators:
+                self.instance_constructor_receiver = params[0].arg
         self.guards.append(pyfacts.guarded_members(node.body))
         outer_attr_error_depth, self.attr_error_depth = self.attr_error_depth, 0  # the body runs later
         outer_call_error_depth, self.call_error_depth = self.call_error_depth, 0
@@ -749,6 +784,8 @@ class _Collector(ast.NodeVisitor):
         self.order_try_depth = outer_order_try
         self.guards.pop()
         self.envs.pop()
+        self.constructor_receiver = outer_constructor_receiver
+        self.instance_constructor_receiver = outer_instance_constructor_receiver
         self.scope = outer_scope
         self.mod.typed_attrs.extend(
             TypedAttr(name, attr, line, typ)
@@ -1177,6 +1214,7 @@ class _Collector(ast.NodeVisitor):
         expects_file = pyfacts.expects_file_error(node, imports=self.mod.imports, shadowed=shadowed)
         expects_store = pyfacts.expects_attribute_error(node)
         may_fail = pyfacts.expects_import_error(node)
+        fails_process = pyfacts.expects_process_error(node)
         probes_name = pyfacts.expects_name_error(node)
         statement = "async with" if isinstance(node, ast.AsyncWith) else "with"
         self.patch_error_depth += probes or expects_store or may_fail  # also `with raises(...), patch(...):`
@@ -1202,6 +1240,7 @@ class _Collector(ast.NodeVisitor):
         self.store_error_depth += expects_store
         self.name_error_depth += probes_name
         self.try_depth += may_fail
+        self.process_error_depth += fails_process
         for stmt in node.body:
             self.visit(stmt)
         self.attr_error_depth -= probes
@@ -1210,6 +1249,7 @@ class _Collector(ast.NodeVisitor):
         self.store_error_depth -= expects_store
         self.name_error_depth -= probes_name
         self.try_depth -= may_fail
+        self.process_error_depth -= fails_process
         self.patch_error_depth -= probes or expects_store or may_fail
         if expects_file or added_file_depth:
             self.guarded_paths = before_with_guards
@@ -1384,6 +1424,8 @@ class _Collector(ast.NodeVisitor):
         use = self._value_reads.pop(id(node), None)
         if isinstance(node.ctx, ast.Load) and id(node) not in self._handled:
             typ, via_prop = self._receiver_type_and_source(node.value)
+            if not typ:
+                typ = self._imported_receiver(node.value)
             if typ and not self._guarded(node.value, node.attr):
                 self.mod.member_accesses.append(
                     MemberAccess(
@@ -1397,6 +1439,8 @@ class _Collector(ast.NodeVisitor):
                 )
         elif isinstance(node.ctx, ast.Store) and id(node) not in self._handled and not self.store_error_depth:
             typ, via_prop = self._receiver_type_and_source(node.value)
+            if not typ:
+                typ = self._imported_receiver(node.value)
             if typ and not self._guarded(node.value, node.attr):
                 self.mod.member_stores.append(
                     MemberAccess(
@@ -1418,7 +1462,8 @@ class _Collector(ast.NodeVisitor):
             and not self.store_error_depth
             and not self._guarded(node.value, node.attr)
         ):
-            self.mod.attr_refs.append(AttrRef(base, node.attr, node.lineno))
+            guarded = bool(self.try_depth or self.version_depth or self.type_checking_depth or self.env_depth)
+            self.mod.attr_refs.append(AttrRef(base, node.attr, node.lineno, guarded))
             self.attr_scopes.append(self.scope)
         self.generic_visit(node)
 
@@ -1436,7 +1481,7 @@ class _Collector(ast.NodeVisitor):
     def visit_Nonlocal(self, node: ast.Nonlocal) -> None:
         for name in node.names:
             self._scope_bind(name, node.lineno)
-            self._binding_scope().declared_global.add(name)
+            self._binding_scope().declared_nonlocal.add(name)
 
     def visit_MatchAs(self, node: ast.MatchAs) -> None:
         if node.name:
@@ -1528,7 +1573,47 @@ class _Collector(ast.NodeVisitor):
         site.with_statement = self._with_calls.pop(id(node), "")
         if self.call_error_depth:
             site.expects_error = True
-        if isinstance(func, ast.Attribute) and (typ := (pair := self._receiver_type_and_source(func.value))[0]):
+        if (
+            isinstance(func, ast.Name)
+            and func.id == self.constructor_receiver
+            and self.func_depth == 1
+            and len(self.class_stack) == 1
+            and self.scope.kind == "function"
+        ):
+            self.mod.member_accesses.append(
+                MemberAccess(
+                    func.id,
+                    f"@constructor:{self.class_stack[0]}",
+                    "__init__",
+                    node.lineno,
+                    site,
+                )
+            )
+        elif (
+            isinstance(func, ast.Call)
+            and isinstance(func.func, ast.Name)
+            and func.func.id == "type"
+            and len(func.args) == 1
+            and not func.keywords
+            and isinstance(func.args[0], ast.Name)
+            and func.args[0].id == self.instance_constructor_receiver
+            and self.func_depth == 1
+            and len(self.class_stack) == 1
+            and self.scope.kind == "function"
+            and "type" not in self.mod.bound_names
+            and not any("type" in env for env in self.envs)
+            and "type" not in self._shadowed_imports()
+        ):
+            self.mod.member_accesses.append(
+                MemberAccess(
+                    ast.unparse(func),
+                    f"@constructor:{self.class_stack[0]}",
+                    "__init__",
+                    node.lineno,
+                    site,
+                )
+            )
+        elif isinstance(func, ast.Attribute) and (typ := (pair := self._receiver_type_and_source(func.value))[0]):
             self._handled.add(id(func))
             if not self._guarded(func.value, func.attr):
                 self.mod.member_accesses.append(
@@ -1550,6 +1635,18 @@ class _Collector(ast.NodeVisitor):
                     arg_type = self._receiver_type(first)
             self.mod.name_calls.append(NameCall(callee, site, arg_type))
             self.call_scopes.append(self.scope)
+            if isinstance(func, ast.Attribute) and (imp_typ := self._imported_receiver(func.value)):
+                self._handled.add(id(func))
+                if not self._guarded(func.value, func.attr):
+                    self.mod.member_accesses.append(
+                        MemberAccess(
+                            _receiver_text(func.value) or "?",
+                            imp_typ,
+                            func.attr,
+                            node.lineno,
+                            site,
+                        )
+                    )
         fname = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
         if fname == "print" and isinstance(func, ast.Name) and _is_log_print(node):
             self.mod.print_calls.append(node.lineno)
@@ -1558,6 +1655,10 @@ class _Collector(ast.NodeVisitor):
         literal_import = self._import_module_literal(node)
         if literal_import is not None:
             self.mod.dynamic_import_calls.append(DynamicImport(literal_import, node.lineno, in_try=self.try_depth > 0))
+        elif (module_arg := self._subprocess_module(node)) is not None:
+            self.mod.dynamic_import_calls.append(
+                DynamicImport(module_arg.value, module_arg.lineno, in_try=self.try_depth > 0)
+            )
         if (callee := pyfacts.dotted(func)) and (patched := pyfacts.patch_target(node, callee)):
             patched.in_try = self.try_depth > 0 or self.patch_error_depth > 0
             self.patches.append((callee, patched, self.scope))
@@ -1586,6 +1687,42 @@ class _Collector(ast.NodeVisitor):
         self.file_error_depth -= expects_file
         if guarded_lambda is not None:
             self._file_error_lambdas.discard(id(guarded_lambda))
+
+    def _subprocess_module(self, node: ast.Call) -> ast.Constant | None:
+        """Recognize Python -m commands without mistaking script arguments for interpreter flags."""
+        argv = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "args"), None)
+        if not isinstance(argv, ast.List) or len(argv.elts) < 3:
+            return None
+        # In another folder or with its own PYTHONPATH the command finds other modules.
+        elsewhere = self.cwd_changed or any(kw.arg in (None, "cwd", "env") for kw in node.keywords)
+        if elsewhere or self.process_error_depth:
+            return None
+        executable, flag, module = argv.elts[:3]
+        if not isinstance(flag, ast.Constant) or flag.value != "-m":
+            return None
+        if not isinstance(module, ast.Constant) or not isinstance(module.value, str):
+            return None
+        if not all(part.isidentifier() for part in module.value.split(".")):
+            return None
+        if _dotted(executable) != "sys.executable" and not (
+            isinstance(executable, ast.Constant)
+            and isinstance(executable.value, str)
+            and re.fullmatch(r"python(?:3(?:[.]\d+)?)?", executable.value)
+        ):
+            return None
+        callee = _dotted(node.func)
+        for imp in self.mod.imports:
+            if imp.module != "subprocess":
+                continue
+            if imp.name is None and callee.startswith(imp.alias + "."):
+                method = callee.removeprefix(imp.alias + ".")
+            elif callee == imp.alias:
+                method = imp.name
+            else:
+                continue
+            if method in {"run", "call", "check_call", "check_output", "Popen"}:
+                return module
+        return None
 
     def _import_module_literal(self, node: ast.Call) -> str | None:
         """The string argument of importlib.import_module() when it is a literal."""
@@ -1755,6 +1892,8 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
         collector.visit(stmt)
     for bound_name in mod.module_lambdas.keys() & (collector.module_rebound | collector.rebound):
         mod.module_lambdas[bound_name] = None
+    rebound = collector.module_rebound | collector.rebound
+    mod.module_types = {k: v for k, v in collector.envs[0].items() if v and k not in rebound}
     for sym in mod.top_level():
         if sym.kind == "function" and sym.name in (collector.module_rebound | collector.rebound):
             sym.returns_only_none = sym.returns_plain_value = False
@@ -1781,6 +1920,7 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
         and use.line < scope.binds[use.name]
         and use.name not in scope.unsafe
         and use.name not in scope.declared_global
+        and use.name not in scope.declared_nonlocal
         and use.name not in scope.deleted
     ]
     # Only now is every scope complete: a name may be bound below the line that uses it.

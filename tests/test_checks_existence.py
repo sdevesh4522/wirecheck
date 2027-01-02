@@ -998,6 +998,49 @@ def test_wc102_module_removed_from_the_standard_library(repo, module, version, h
     assert f.message == f"`{module}` was removed from the standard library in Python {version}"
 
 
+@pytest.mark.parametrize(
+    "source,symbol,version,replacement",
+    [
+        ("from collections import Mapping", "collections.Mapping", "3.10", "collections.abc.Mapping"),
+        (
+            "import collections as c\nx = c.MutableSequence",
+            "collections.MutableSequence",
+            "3.10",
+            "collections.abc.MutableSequence",
+        ),
+        ("import inspect\ninspect.getargspec(run)", "inspect.getargspec", "3.11", "inspect.getfullargspec"),
+        ("from asyncio import coroutine as coro", "asyncio.coroutine", "3.11", "async def"),
+    ],
+)
+def test_wc102_removed_name(repo, source, symbol, version, replacement):
+    repo.write({"app/api.py": source + "\n"})
+    (problem,) = findings_for(repo.check(), "WC102")
+    assert symbol in problem.message and version in problem.message
+    assert replacement in problem.hint
+    assert problem.line == len(source.splitlines())
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from collections.abc import Mapping",
+        "from collections import Counter",
+        "import inspect\ninspect.getfullargspec(run)",
+        "import asyncio\nasyncio.coroutines",
+        "import inspect as i\ndef f():\n    from unittest.mock import sentinel as i\n    return i.getargspec",
+        "import collections\ncollections.abc.Mapping",
+        "try:\n    import inspect\n    inspect.getargspec(run)\nexcept ImportError:\n    pass",
+        "try:\n    from collections import Mapping\nexcept ImportError:\n    from collections.abc import Mapping",
+        "import inspect\ntry:\n    inspect.getargspec(run)\nexcept ImportError:\n    pass",
+        "import inspect\ndef f(inspect):\n    return inspect.getargspec(run)",
+        "import sys, inspect\nif sys.version_info < (3, 11):\n    inspect.getargspec(run)",
+    ],
+)
+def test_wc102_removed_name_near_miss(repo, source):
+    repo.write({"app/api.py": source + "\n"})
+    assert not findings_for(repo.check(), "WC102")
+
+
 def test_wc102_table_of_removed_modules_fits_this_python():
     for module, (version, _) in _REMOVED_STDLIB.items():
         gone = sys.version_info[:2] >= tuple(int(n) for n in version.split("."))
@@ -3037,6 +3080,50 @@ def test_wc104_multiline_statement_ignore(repo, first):
         assert "`unrelated`" in f.message
 
 
+def test_wc105_imported_module_object_catches_missing_method(repo):
+    repo.write(
+        {
+            "app/shared.py": "class Cart:\n    def total(self):\n        return 0\n\ncart = Cart()\n",
+            "app/pay.py": "from app.shared import cart\n\ndef run():\n    return cart.totl()\n",
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC105")
+    assert "`cart.totl`" in f.message and "total" in f.hint
+
+
+@pytest.mark.parametrize(
+    ("shared", "pay"),
+    [
+        (
+            "class Cart:\n    def total(self):\n        return 0\n\ncart = Cart()\ncart = object()\n",
+            "from app.shared import cart\n\ndef run():\n    return cart.totl()\n",
+        ),
+        (
+            "class Cart:\n    def total(self):\n        return 0\n\ncart = Cart()\n\ndef reset():\n    global cart\n    cart = Cart()\n",
+            "from app.shared import cart\n\ndef run():\n    return cart.totl()\n",
+        ),
+        (
+            "class Cart:\n    def total(self):\n        return 0\n\ncart = Cart()\n",
+            "from app.shared import cart\ncart = object()\n\ndef run():\n    return cart.totl()\n",
+        ),
+    ],
+    ids=["reassigned-in-owner", "global-rebind-in-owner", "reassigned-in-importer"],
+)
+def test_wc105_imported_module_object_silent_when_reassigned(repo, shared, pay):
+    repo.write({"app/shared.py": shared, "app/pay.py": pay})
+
+
+def test_wc105_imported_module_object_silent_when_another_module_sets_it(repo):
+    repo.write(
+        {
+            "app/shared.py": "class Cart:\n    def total(self):\n        return 0\n\ncart = Cart()\n",
+            "app/boot.py": "from app import shared\n\nshared.cart = object()\n",
+            "app/pay.py": "from app.shared import cart\n\ndef run():\n    return cart.totl()\n",
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
 @pytest.mark.parametrize(
     "decorator_import, decorator",
     [
@@ -3294,6 +3381,168 @@ def test_wc105_property_silent_when_rebound_later_in_class(repo, rebind):
     assert not findings_for(repo.check(), "WC105")
 
 
+# WC105: `with Thing() as x:` ----------------------------------------------------------
+def test_wc105_with_as_self_flags_typo(repo):
+    repo.write(
+        {
+            "app/session.py": (
+                "class Session:\n"
+                "    def __enter__(self):\n"
+                "        return self\n\n"
+                "    def __exit__(self, *args):\n"
+                "        pass\n\n"
+                "    def send(self):\n"
+                "        return 1\n"
+            ),
+            "app/use.py": (
+                "from app.session import Session\n\n\ndef run():\n    with Session() as s:\n        s.sendd()\n"
+            ),
+        }
+    )
+    for use_cache in (False, True):
+        (f,) = findings_for(repo.check(use_cache=use_cache), "WC105")
+        assert (f.path, f.line, f.symbol) == ("app/use.py", 6, "app.session.Session.sendd")
+        assert "`send()`" in f.hint
+
+
+def test_wc105_with_as_self_valid_call_silent(repo):
+    repo.write(
+        {
+            "app/session.py": (
+                "class Session:\n"
+                "    def __enter__(self):\n"
+                "        return self\n\n"
+                "    def __exit__(self, *args):\n"
+                "        pass\n\n"
+                "    def send(self):\n"
+                "        return 1\n"
+            ),
+            "app/use.py": (
+                "from app.session import Session\n\n\ndef run():\n    with Session() as s:\n        s.send()\n"
+            ),
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
+@pytest.mark.parametrize(
+    "session_source",
+    [
+        (
+            "class Conn:\n    pass\n\n\n"
+            "class Session:\n"
+            "    def __enter__(self):\n"
+            "        return Conn()\n\n"
+            "    def __exit__(self, *args):\n"
+            "        pass\n\n"
+            "    def send(self):\n"
+            "        return 1\n"
+        ),
+        (
+            "class Session:\n"
+            "    def __enter__(self):\n"
+            "        if False:\n"
+            "            return self\n\n"
+            "    def __exit__(self, *args):\n"
+            "        pass\n\n"
+            "    def send(self):\n"
+            "        return 1\n"
+        ),
+        ("from ext import ExternalBase\n\n\nclass Session(ExternalBase):\n    def send(self):\n        return 1\n"),
+        (
+            "from ext import ExternalMixin\n\n\n"
+            "class Base:\n"
+            "    def __enter__(self):\n"
+            "        return self\n\n"
+            "    def __exit__(self, *args):\n"
+            "        pass\n\n\n"
+            "class Session(ExternalMixin, Base):\n"
+            "    def send(self):\n"
+            "        return 1\n"
+        ),
+        (
+            "class Base:\n"
+            "    def __enter__(self):\n"
+            "        return self\n\n"
+            "    def __exit__(self, *args):\n"
+            "        pass\n\n\n"
+            "class Session(Base):\n"
+            "    def __enter__(self):\n"
+            "        return object()\n\n"
+            "    def send(self):\n"
+            "        return 1\n"
+        ),
+    ],
+    ids=["returns-other", "may-fall-through", "external-base", "external-base-before-project-base", "override"],
+)
+def test_wc105_with_as_silent_when_enter_type_unknown(repo, session_source):
+    repo.write(
+        {
+            "app/session.py": session_source,
+            "app/use.py": (
+                "from app.session import Session\n\n\ndef run():\n    with Session() as s:\n        s.sendd()\n"
+            ),
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
+def test_wc105_with_as_silent_when_bases_disagree_on_enter(repo):
+    """Python takes `Right.__enter__` here, not the one of `Base` that `Left` inherits."""
+    repo.write(
+        {
+            "app/session.py": (
+                "class Base:\n"
+                "    def __enter__(self):\n"
+                "        return self\n\n"
+                "    def __exit__(self, *args):\n"
+                "        pass\n\n\n"
+                "class Left(Base):\n"
+                "    pass\n\n\n"
+                "class Right(Base):\n"
+                "    def __enter__(self):\n"
+                "        return object()\n\n\n"
+                "class Session(Left, Right):\n"
+                "    pass\n"
+            ),
+            "app/use.py": (
+                "from app.session import Session\n\n\ndef run():\n    with Session() as s:\n        s.sendd()\n"
+            ),
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
+def test_wc105_with_as_inherited_enter_returning_self(repo):
+    repo.write(
+        {
+            "app/base.py": (
+                "class BaseContext:\n"
+                "    def __enter__(self):\n"
+                "        return self\n\n"
+                "    def __exit__(self, *args):\n"
+                "        pass\n"
+            ),
+            "app/session.py": (
+                "from app.base import BaseContext\n\n\n"
+                "class Session(BaseContext):\n"
+                "    def send(self):\n"
+                "        return 1\n"
+            ),
+            "app/use.py": (
+                "from app.session import Session\n\n\n"
+                "def run():\n"
+                "    with Session() as s:\n"
+                "        s.send()\n"
+                "        s.sendd()\n"
+            ),
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC105")
+    assert (f.path, f.line, f.symbol) == ("app/use.py", 7, "app.session.Session.sendd")
+    assert "`send()`" in f.hint
+
+
 @pytest.mark.parametrize(
     "export", ['__all__ = ["save_all"]', '__all__ = ("save_all",)', '__all__ = []\n__all__ += ["save_all"]']
 )
@@ -3370,3 +3619,120 @@ def test_wc101_dunder_all_unindexed_submodule(repo, name, files):
     repo.write({"app/__init__.py": f'__all__ = ["{name}", "missing"]\n'})
     (f,) = findings_for(repo.check(), "WC101")
     assert f.symbol == "app.missing"
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    ["list[int]", "dict[str, int]", "set[int]", "tuple[int, ...]"],
+)
+def test_wc105_builtin_generic_parameter(repo, annotation):
+    repo.write({"app/shop.py": (f"def add(rows: {annotation}):\n    rows.push(1)\n")})
+    (f,) = findings_for(repo.check(), "WC105")
+    assert "rows.push" in f.message
+
+
+@pytest.mark.parametrize(
+    "annotation, method",
+    [
+        ("list[int]", "append"),
+        ("dict[str, int]", "get"),
+        ("set[int]", "add"),
+        ("tuple[int, ...]", "count"),
+    ],
+)
+def test_wc105_builtin_generic_parameter_valid_method(repo, annotation, method):
+    repo.write({"app/shop.py": (f"def add(rows: {annotation}):\n    rows.{method}(1)\n")})
+    assert not findings_for(repo.check(), "WC105")
+
+
+@pytest.mark.parametrize("method", ["run", "call", "check_call", "check_output", "Popen"])
+def test_wc101_subprocess_missing_module(repo, method):
+    repo.write(
+        {
+            "app/worker.py": "",
+            "start.py": f'import subprocess, sys\nsubprocess.{method}([sys.executable, "-m", "app.wroker"])\n',
+        }
+    )
+    (error,) = findings_for(repo.check(), "WC101")
+    assert "app.wroker" in error.message
+    assert "worker" in error.hint
+    assert error.line == 2
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        'sys.executable, "-m", "app.users"',
+        'sys.executable, "-m", "app.cli"',
+        'sys.executable, "-m", "pytest"',
+        'sys.executable, "-m", "pip"',
+        'sys.executable, "-m", name',
+        '"git", "commit", "-m", "app.wroker"',
+        'sys.executable, "script.py", "-m", "app.wroker"',
+    ],
+)
+def test_wc101_subprocess_near_miss(repo, args):
+    repo.write(
+        {
+            "app/cli/__init__.py": "",
+            "app/cli/__main__.py": "",
+            "start.py": f"import subprocess, sys\nsubprocess.run([{args}])\n",
+        }
+    )
+    assert not findings_for(repo.check(), "WC101")
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "subprocess.run(CMD, cwd=folder)",
+        "subprocess.run(CMD, env={'PYTHONPATH': folder})",
+        "subprocess.run(CMD, **options)",
+        "os.chdir(folder)\n    subprocess.run(CMD)",
+        "with pytest.raises(subprocess.CalledProcessError):\n        subprocess.run(CMD, check=True)",
+    ],
+)
+def test_wc101_subprocess_that_may_find_other_modules_is_silent(repo, call):
+    call = call.replace("CMD", '[sys.executable, "-m", "app.made"]')
+    repo.write({"start.py": f"import os, subprocess, sys\nimport pytest\n\ndef test_a(folder, options):\n    {call}\n"})
+    assert not findings_for(repo.check(), "WC101")
+
+
+def test_wc105_tuple_assignment_missing_member(repo):
+    repo.write(
+        {
+            "app/cart.py": """
+                class Cart:
+                    def total(self):
+                        return 3
+
+                def run():
+                    cart, count = Cart(), 2
+                    return cart.totl()
+            """
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC105")
+    assert "totl" in f.message and "total" in f.hint
+
+
+def test_wc105_tuple_assignment_valid_and_ambiguous_stay_silent(repo):
+    repo.write(
+        {
+            "app/cart.py": """
+                class Cart:
+                    def total(self):
+                        return 3
+
+                def get_objects():
+                    return Cart(), 2
+
+                def run(xs):
+                    cart, count = Cart(), 2
+                    a, b = get_objects()
+                    c, *rest = Cart(), 2
+                    return cart.total(), a.totl(), c.totl()
+            """
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")

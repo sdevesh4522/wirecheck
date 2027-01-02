@@ -141,6 +141,7 @@ class ClassInfo:
     dynamic: bool = False  # __getattr__, setattr(self, ...), metaclass, unknown decorator...
     dataclass_like: bool = False
     read_only: set[str] = field(default_factory=set)  # `@property` members with no setter
+    enter_returns_self: bool = False  # undecorated `__enter__` always returns `self`
 
     def own_members(self) -> set[str]:
         return set(self.methods) | self.class_attrs | self.instance_attrs
@@ -181,7 +182,8 @@ class MemberAccess:
     """`receiver.attr` where the receiver's class is known locally."""
 
     receiver: str  # as written, e.g. "self" or "self.repo" or "user"
-    # Dotted class name as written in this module, "@class:Name" for self, "@super:Name" for `super()` in that class.
+    # Dotted class name as written in this module, "@class:Name" for self, "@super:Name" for `super()` in that class,
+    # or "@enter:Expr" for `with Expr as x:`.
     type_expr: str
     attr: str
     line: int
@@ -241,6 +243,7 @@ class AttrRef:
     base: str  # what the attribute is read from: a local name, or `app.store` when `app` is imported
     attr: str
     line: int
+    guarded: bool = False
 
 
 @dataclass
@@ -301,6 +304,7 @@ class Module:
     importable: bool = True  # False for files whose path is not a module name (scripts/build-docs.py)
     symbols: dict[str, Symbol] = field(default_factory=dict)  # qualname -> Symbol
     module_lambdas: dict[str, ParamSpec | None] = field(default_factory=dict)  # None when rebound
+    module_types: dict[str, str] = field(default_factory=dict)  # single top-level binding -> receiver type
     imports: list[ImportRef] = field(default_factory=list)
     attr_refs: list[AttrRef] = field(default_factory=list)
     name_loads: list[NameUse] = field(default_factory=list)

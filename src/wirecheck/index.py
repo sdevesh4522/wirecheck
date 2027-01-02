@@ -22,7 +22,7 @@ from pathlib import Path, PurePosixPath
 
 from . import __version__
 from .config import Config, cache_dir
-from .gitdiff import PYTHON_SUFFIXES, StagedTree, decode_source
+from .gitdiff import PYTHON_SUFFIXES, StagedTree, decode_source, is_notebook
 from .model import (
     AttrRef,
     CallSite,
@@ -72,7 +72,7 @@ _NON_SYMBOL_EXTS = {
     "js", "json", "lock", "log", "md", "pdf", "png", "py", "pyc", "pyw", "rst", "sh", "sql", "svg",
     "tar", "toml", "ts", "txt", "wasm", "xml", "yaml", "yml", "zip",
 }  # fmt: skip
-_CACHE_SCHEMA = 78
+_CACHE_SCHEMA = 80
 _MODULE_DUNDERS = {
     "__file__",
     "__name__",
@@ -353,6 +353,7 @@ class ProjectIndex:
     config_refs: set[str] = field(default_factory=set)
     template_refs: set[str] = field(default_factory=set)
     text_files: list[str] = field(default_factory=list)
+    notebook_files: list[str] = field(default_factory=list)  # only listed: nothing imports a notebook
     top_packages: set[str] = field(default_factory=set)
     stats: dict = field(default_factory=dict)
     oversized_files: set[str] = field(default_factory=set)
@@ -637,11 +638,66 @@ class ProjectIndex:
 
     def resolve_type(self, mod: Module, type_expr: str) -> str | None:
         """Fully qualified project class for a receiver type, or None."""
+        if type_expr.startswith("@enter:"):
+            return self._enter_type(mod, type_expr[7:])
         if type_expr.startswith("@class:"):
             fq = f"{mod.name}.{type_expr[7:]}"
             return fq if self.class_info(fq) else None
+        if type_expr.startswith("@import:"):
+            name = type_expr[8:]
+            imp = self._import_binding(mod, name)
+            if imp is None or imp.name is None or imp.is_star or imp.name in self.foreign_attr_stores:
+                return None  # `shared.cart = ...` in any module may put another object there
+            target_mod = self.modules.get(imp.module)
+            if target_mod is None:
+                return None
+            owner_type = target_mod.module_types.get(imp.name)
+            if owner_type:
+                return self.resolve_type(target_mod, owner_type)
+            if imp.name in target_mod.top_bound:
+                return None
+            ref = self.resolve_export(imp.module, imp.name)
+            if ref is None or ref.kind != "value":
+                return None
+            owner_mod = self.modules.get(ref.module)
+            if owner_mod is None:
+                return None
+            sym_name = ref.fq.rsplit(".", 1)[-1]
+            owner_type = owner_mod.module_types.get(sym_name)
+            if not owner_type:
+                return None
+            return self.resolve_type(owner_mod, owner_type)
         ref = self.resolve_dotted(mod, type_expr)
         return ref.fq if ref is not None and ref.kind == "class" else None
+
+    def _enter_type(self, mod: Module, type_expr: str) -> str | None:
+        """Class of `x` in `with Expr as x:` when `Expr`'s `__enter__` always returns `self`."""
+        if type_expr.startswith("@enter:"):
+            return None
+        cls_fq = self.resolve_type(mod, type_expr)
+        if cls_fq is None:
+            return None
+        owner = self._enter_owner(cls_fq)
+        if owner is None:
+            return None
+        owner_entry = self.class_info(owner)
+        if owner_entry is None or not owner_entry[1].enter_returns_self:
+            return None
+        return cls_fq
+
+    def _enter_owner(self, fq: str, _seen: frozenset[str] = frozenset()) -> str | None:
+        entry = self.class_info(fq)
+        if entry is None or fq in _seen or entry[1].dynamic:
+            return None
+        if "__enter__" in entry[1].own_members():
+            return fq
+        owners: set[str] = set()
+        for base in self.class_bases(fq):
+            if base is None:
+                return None
+            if base.kind == "class" and (found := self._enter_owner(base.fq, _seen | {fq})):
+                owners.add(found)
+        return owners.pop() if len(owners) == 1 else None  # two different ones: the base order decides
 
     def super_class(self, mod: Module, name: str) -> str | None:
         """The project class where `super()` starts to look, in a method of class `name` of `mod`.
@@ -1053,7 +1109,7 @@ def _module_from_dict(d: dict) -> Module:
     d["symbols"] = {k: Symbol(**{**v, "params": _spec(v.get("params"))}) for k, v in d["symbols"].items()}
     d["module_lambdas"] = {name: _spec(spec) for name, spec in d["module_lambdas"].items()}
     d["imports"] = [ImportRef(**i) for i in d["imports"]]
-    d["attr_refs"] = _Deferred(d["attr_refs"], lambda a: AttrRef(a[0], a[1], a[2]))
+    d["attr_refs"] = _Deferred(d["attr_refs"], lambda a: AttrRef(*a))
     d["name_loads"] = _Deferred(d["name_loads"], lambda n: NameUse(n[0], n[1]))
     d["path_refs"] = _Deferred(d.get("path_refs", []), lambda n: NameUse(n[0], n[1]))
     d["hidden_loads"] = [HiddenUse(**h) for h in d["hidden_loads"]]
@@ -1070,6 +1126,7 @@ def _module_from_dict(d: dict) -> Module:
                 "instance_attrs": set(v["instance_attrs"]),
                 "read_only": set(v["read_only"]),
                 "property_types": dict(v.get("property_types", {})),
+                "enter_returns_self": bool(v.get("enter_returns_self", False)),
             }
         )
         for k, v in d["classes"].items()
@@ -1106,7 +1163,7 @@ def _plain(value):
     thousands of small dicts with the same keys, where a row is one list.
     """
     if isinstance(value, AttrRef):
-        return [value.base, value.attr, value.line]
+        return [value.base, value.attr, value.line, value.guarded]
     if isinstance(value, NameUse):
         return [value.name, value.line]
     if isinstance(value, CallSite):
@@ -1362,6 +1419,7 @@ def build_index(
 
     index.top_packages = {name.split(".")[0] for name in index.modules}
     index.text_files = text_files
+    index.notebook_files = [p for p in files if is_notebook(p)]
     for rel in text_files:
         if staged_tree is not None:
             text = config_text.pop(rel, "")

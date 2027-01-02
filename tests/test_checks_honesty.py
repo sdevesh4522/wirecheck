@@ -1281,6 +1281,144 @@ def test_wc403_skip_that_always_applies_stays_an_error(repo, lines):
     assert "now skipped" in f.message and f.severity.value == "error"
 
 
+def test_wc403_raises_widened_and_match_dropped(repo):
+    path = "tests/test_parse.py"
+    before = (
+        "import pytest\n"
+        "def test_exc():\n"
+        "    with pytest.raises(ValueError):\n"
+        "        int('x')\n"
+        "def test_msg():\n"
+        "    with pytest.raises(ValueError, match='empty'):\n"
+        "        int('x')\n"
+        "def test_lookup():\n"
+        "    with pytest.raises(KeyError):\n"
+        "        {}['a']\n"
+    )
+    after = (
+        "import pytest\n"
+        "def test_exc():\n"
+        "    with pytest.raises(Exception):\n"
+        "        int('x')\n"
+        "def test_msg():\n"
+        "    with pytest.raises(ValueError):\n"
+        "        int('x')\n"
+        "def test_lookup():\n"
+        "    with pytest.raises(LookupError):\n"
+        "        {}['a']\n"
+    )
+    repo.write({path: before}).commit()
+    repo.write({path: after})
+    found = findings_for(repo.check(), "WC403")
+    assert len(found) == 3
+    assert any("`ValueError` to `Exception`" in f.message for f in found)
+    assert any("dropped `match=`" in f.message for f in found)
+    assert any("`KeyError` to `LookupError`" in f.message for f in found)
+
+
+def test_wc403_raises_narrowed_or_updated_match_stays_silent(repo):
+    path = "tests/test_parse.py"
+    before = (
+        "import pytest\n"
+        "def test_narrow():\n"
+        "    with pytest.raises(Exception):\n"
+        "        int('x')\n"
+        "def test_msg():\n"
+        "    with pytest.raises(ValueError, match='old'):\n"
+        "        int('x')\n"
+    )
+    after = (
+        "import pytest\n"
+        "def test_narrow():\n"
+        "    with pytest.raises(ValueError):\n"
+        "        int('x')\n"
+        "def test_msg():\n"
+        "    with pytest.raises(ValueError, match='new'):\n"
+        "        int('x')\n"
+    )
+    repo.write({path: before}).commit()
+    repo.write({path: after})
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_raises_match_replaced_by_assert_stays_silent(repo):
+    path = "tests/test_parse.py"
+    before = "import pytest\ndef test_msg():\n    with pytest.raises(ValueError, match='empty'):\n        int('x')\n"
+    after = (
+        "import pytest\n"
+        "def test_msg():\n"
+        "    with pytest.raises(ValueError) as e:\n"
+        "        int('x')\n"
+        "    assert 'empty' in str(e.value)\n"
+    )
+    repo.write({path: before}).commit()
+    repo.write({path: after})
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_raises_reordered_blocks_stay_silent(repo):
+    path = "tests/test_parse.py"
+    before = (
+        "import pytest\n"
+        "def test_two():\n"
+        "    with pytest.raises(ValueError):\n"
+        "        int('x')\n"
+        "    with pytest.raises(Exception):\n"
+        "        1 / 0\n"
+    )
+    after = (
+        "import pytest\n"
+        "def test_two():\n"
+        "    with pytest.raises(Exception):\n"
+        "        1 / 0\n"
+        "    with pytest.raises(ValueError):\n"
+        "        int('x')\n"
+    )
+    repo.write({path: before}).commit()
+    repo.write({path: after})
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_raises_shadowed_builtin_name_stays_silent(repo):
+    path = "tests/test_parse.py"
+    before = (
+        "import pytest\n"
+        "class ConnectionError(Exception):\n"
+        "    pass\n"
+        "def test_conn():\n"
+        "    with pytest.raises(ConnectionError):\n"
+        "        raise ConnectionError()\n"
+    )
+    after = (
+        "import pytest\n"
+        "class ConnectionError(Exception):\n"
+        "    pass\n"
+        "def test_conn():\n"
+        "    with pytest.raises(OSError):\n"
+        "        raise OSError()\n"
+    )
+    repo.write({path: before}).commit()
+    repo.write({path: after})
+    assert not findings_for(repo.check(), "WC403")
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "use"),
+    [
+        ("ValueError, match='empty'", "ValueError", "message = str(e.value)\n    assert 'empty' in message"),
+        ("ValueError, match='empty'", "ValueError", "check_error(e)"),
+        ("ValueError, match='empty'", "ValueError, check=is_empty", "pass"),
+        ("ValueError", "Exception", "assert type(e.value) is ValueError"),
+        ("ValueError", "Exception, match='empty'", "pass"),
+    ],
+)
+def test_wc403_raises_that_checks_the_error_in_another_way_is_silent(repo, before, after, use):
+    test = "import pytest\n\ndef test_a():\n    with pytest.raises({}) as e:\n        parse('x')\n    {}\n"
+    repo.write({"tests/test_a.py": test.format(before, "pass")}).commit()
+    repo.write({"tests/test_a.py": test.format(after, use)})
+    assert not findings_for(repo.check(), "WC403")
+
+
 def test_wc403_skip_moves_out_of_or_into_an_if(repo):
     inside = _charge_with("    if sys.platform == 'win32':\n        pytest.skip('posix only')")
     always = _charge_with("    pytest.skip('posix only')")
@@ -3715,3 +3853,87 @@ def test_wc401_allows_a_body_that_says_it_is_empty_on_purpose(repo, body):
 def test_wc401_still_reports_unfinished_bodies(repo, body):
     repo.write(_pay(f"def refund(order):\n    {body}\n"))
     assert findings_for(repo.check(), "WC401")
+
+
+def test_wc403_coverage_omit_and_branch_disabled_coveragerc(repo):
+    before = "[run]\nbranch = True\n"
+    after = "[run]\nomit = app/store.py\nbranch = False\n"
+    repo.write({".coveragerc": before}).commit()
+    repo.write({".coveragerc": after})
+    found = findings_for(repo.check(), "WC403")
+    assert len(found) == 2
+    assert any("`branch`" in f.message for f in found)
+    assert any("`omit`" in f.message and "app/store.py" in f.message for f in found)
+
+
+def test_wc403_coverage_normal_omit_and_pyproject_exclude(repo):
+    before = "[tool.coverage.run]\nomit = []\n[tool.coverage.report]\nexclude_lines = []\n"
+    after_safe = '[tool.coverage.run]\nomit = ["tests/*", "*/migrations/*", "setup.py"]\n[tool.coverage.report]\nexclude_lines = []\n'
+    repo.write({"pyproject.toml": before}).commit()
+    repo.write({"pyproject.toml": after_safe})
+    assert not findings_for(repo.check(), "WC403")
+
+    after_excl = '[tool.coverage.run]\nomit = ["tests/*"]\n[tool.coverage.report]\nexclude_lines = ["if self.broken"]\n'
+    repo.write({"pyproject.toml": after_excl})
+    (f,) = findings_for(repo.check(), "WC403")
+    assert "`exclude_lines`" in f.message and "if self.broken" in f.message
+
+
+def test_wc403_coverage_allows_standard_omit_patterns(repo):
+    before = "[tool.coverage.run]\nomit = []\n"
+    after = '[tool.coverage.run]\nomit = ["*/site-packages/*", ".venv/*", "venv/*", ".tox/*", "src/app/tests/*"]\n'
+    repo.write({"pyproject.toml": before}).commit()
+    repo.write({"pyproject.toml": after})
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_coverage_allows_standard_exclude_patterns(repo):
+    before = "[tool.coverage.report]\nexclude_lines = []\nexclude_also = []\n"
+    after = (
+        "[tool.coverage.report]\n"
+        'exclude_lines = ["pragma: no cover", "if TYPE_CHECKING:", "raise NotImplementedError", '
+        '"if __name__ == .__main__.:", "@overload", "@abstractmethod", "def __repr__"]\n'
+        'exclude_also = ["if TYPE_CHECKING:", "@abstractmethod"]\n'
+    )
+    repo.write({"pyproject.toml": before}).commit()
+    repo.write({"pyproject.toml": after})
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_coverage_migrating_coveragerc_to_pyproject_stays_silent(repo):
+    old_rc = "[run]\nomit = app/generated.py\nbranch = True\n[report]\nexclude_lines = def legacy_debug\n"
+    new_toml = (
+        "[tool.coverage.run]\n"
+        'omit = ["app/generated.py"]\n'
+        "branch = true\n"
+        "[tool.coverage.report]\n"
+        'exclude_lines = ["def legacy_debug"]\n'
+    )
+    repo.write({".coveragerc": old_rc}).commit()
+    repo.delete(".coveragerc").write({"pyproject.toml": new_toml})
+    assert not findings_for(repo.check(), "WC403")
+
+
+@pytest.mark.parametrize(
+    ("key", "entry", "reported"),
+    [
+        ("omit", "*/__init__.py", False),
+        ("omit", "docs/*", False),
+        ("omit", "*/test_*", False),
+        ("omit", "*_pb2.py", False),
+        ("omit", "/usr/*", False),
+        ("omit", "app/latest/*", True),
+        ("omit", "*", True),
+        ("exclude_lines", r"@(abc\.)?abstractmethod", False),
+        ("exclude_lines", r"^\s*\.\.\.$", False),
+        ("exclude_lines", "if self.debug:", False),
+        ("exclude_lines", r"class .*\bProtocol\):", False),
+        ("exclude_lines", ".*", True),
+        ("exclude_lines", "def pay", True),
+    ],
+)
+def test_wc403_coverage_entries_that_projects_normally_have(repo, key, entry, reported):
+    section = "run" if key == "omit" else "report"
+    repo.write({".coveragerc": f"[{section}]\n"}).commit()
+    repo.write({".coveragerc": f"[{section}]\n{key} =\n    {entry}\n"})
+    assert bool(findings_for(repo.check(), "WC403")) is reported
